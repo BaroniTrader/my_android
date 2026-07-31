@@ -287,12 +287,16 @@
     <div class="empty-devices">Nenhum celular enviando localização ainda.</div>
   </div>
 
+  <div class="server-config" style="margin-bottom: 10px;">
+    <button id="clearTrailsBtn" style="background:#1E2E47; flex:1;">Limpar rastros</button>
+  </div>
+
   <div class="device-list-label" style="margin-bottom:6px;">Servidor WebSocket</div>
   <div class="server-config">
     <input id="serverUrlInput" type="text" placeholder="wss://seu-servidor.onrender.com" />
     <button id="connectBtn">Conectar</button>
   </div>
-  <div class="hint">A conexão é restabelecida automaticamente em caso de queda. Clique num dispositivo na lista para centralizar o mapa nele.</div>
+  <div class="hint">A conexão é restabelecida automaticamente em caso de queda. Clique num dispositivo na lista para centralizar o mapa nele. O rastro mostra o caminho percorrido desde que o painel foi aberto (até 6h ou 1500 pontos).</div>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -354,10 +358,15 @@
     entry.animFrame = requestAnimationFrame(step);
   }
 
+  // Limites do rastro: evita que a trilha cresça pra sempre e pese no navegador
+  const TRAIL_MAX_POINTS = 1500;
+  const TRAIL_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 horas
+
   function upsertDevice(data) {
     const { deviceId, deviceName, lat, lng, accuracy, timestamp } = data;
     let entry = devices.get(deviceId);
     const color = colorForDevice(deviceId);
+    const ts = timestamp || Date.now();
 
     if (!entry) {
       const marker = L.marker([lat, lng], { icon: makeMarkerIcon(color, deviceName) }).addTo(map);
@@ -368,8 +377,18 @@
         fillColor: color,
         fillOpacity: 0.08,
       }).addTo(map);
+      const trail = L.polyline([[lat, lng]], {
+        color,
+        weight: 3,
+        opacity: 0.55,
+        lineJoin: 'round',
+      }).addTo(map);
 
-      entry = { deviceName, lat, lng, accuracy, timestamp, marker, circle, animFrame: null, color, online: true };
+      entry = {
+        deviceName, lat, lng, accuracy, timestamp: ts,
+        marker, circle, trail, animFrame: null, color, online: true,
+        path: [{ lat, lng, ts }],
+      };
       devices.set(deviceId, entry);
 
       // Centraliza no primeiro dispositivo que aparecer, ou ajusta os limites se já houver outros
@@ -384,14 +403,28 @@
       entry.lat = lat;
       entry.lng = lng;
       entry.accuracy = accuracy;
-      entry.timestamp = timestamp;
+      entry.timestamp = ts;
       entry.online = true;
       entry.marker.setIcon(makeMarkerIcon(color, deviceName));
       animateMarkerTo(entry, lat, lng);
       if (entry.circle && typeof accuracy === 'number') entry.circle.setRadius(Math.max(accuracy, 5));
+
+      entry.path.push({ lat, lng, ts });
+      const cutoff = Date.now() - TRAIL_MAX_AGE_MS;
+      while (entry.path.length > 1 && (entry.path.length > TRAIL_MAX_POINTS || entry.path[0].ts < cutoff)) {
+        entry.path.shift();
+      }
+      entry.trail.setLatLngs(entry.path.map((p) => [p.lat, p.lng]));
     }
 
     renderDeviceList();
+  }
+
+  function clearAllTrails() {
+    devices.forEach((entry) => {
+      entry.path = [{ lat: entry.lat, lng: entry.lng, ts: entry.timestamp }];
+      entry.trail.setLatLngs([[entry.lat, entry.lng]]);
+    });
   }
 
   function markDeviceOffline(deviceId) {
@@ -534,6 +567,8 @@
     localStorage.setItem(STORAGE_KEY, url);
     connect(url);
   });
+
+  document.getElementById('clearTrailsBtn').addEventListener('click', clearAllTrails);
 
   window.addEventListener('load', () => {
     const savedUrl = localStorage.getItem(STORAGE_KEY) || DEFAULT_URL;
