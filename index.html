@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+<title>Painel de Rastreamento ao Vivo</title>
+
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+<style>
+  :root {
+    --bg: #0B1220;
+    --panel: #111C2Ecc;
+    --panel-solid: #111C2E;
+    --border: #1E2E47;
+    --text: #E4ECF7;
+    --muted: #5C7091;
+    --signal-live: #1FB55A;
+    --signal-connecting: #F2A93B;
+    --signal-off: #E5484D;
+  }
+
+  * { box-sizing: border-box; }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    font-family: 'Inter', -apple-system, sans-serif;
+    color: var(--text);
+    overflow: hidden;
+  }
+
+  #map {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    background: var(--bg);
+  }
+
+  .leaflet-tile-pane { filter: saturate(0.85) brightness(0.92) contrast(1.05); }
+  .leaflet-container { background: var(--bg); }
+
+  /* ---------- Painel flutuante ---------- */
+  .panel {
+    position: absolute;
+    top: 16px;
+    left: 16px;
+    z-index: 500;
+    width: 320px;
+    max-width: calc(100vw - 32px);
+    max-height: calc(100vh - 32px);
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 18px 18px 16px;
+    box-shadow: 0 12px 40px rgba(0,0,0,0.45);
+    overflow: hidden;
+  }
+
+  .panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    flex-shrink: 0;
+  }
+
+  .panel-title {
+    font-size: 13px;
+    font-weight: 700;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+
+  .signal {
+    position: relative;
+    width: 14px;
+    height: 14px;
+    flex-shrink: 0;
+  }
+  .signal .dot {
+    position: absolute;
+    inset: 3px;
+    border-radius: 50%;
+    background: var(--dot-color, var(--signal-off));
+    z-index: 2;
+  }
+  .signal .sweep {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: var(--dot-color, var(--signal-off));
+    opacity: 0.55;
+    animation: pulse 1.8s ease-out infinite;
+  }
+  .signal.off .sweep { animation: none; opacity: 0; }
+
+  @keyframes pulse {
+    0%   { transform: scale(0.4); opacity: 0.55; }
+    100% { transform: scale(2.6); opacity: 0; }
+  }
+
+  .status-row { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; flex-shrink: 0; }
+  .status-label { font-size: 14px; font-weight: 600; }
+
+  /* ---------- Lista de dispositivos ---------- */
+  .device-list-label {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    margin-bottom: 8px;
+    flex-shrink: 0;
+  }
+
+  .device-list {
+    overflow-y: auto;
+    margin-bottom: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .device-card {
+    background: #0B1220;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 10px 12px;
+    cursor: pointer;
+    transition: border-color 0.15s ease;
+  }
+  .device-card:hover { border-color: var(--muted); }
+  .device-card.stale { opacity: 0.55; }
+
+  .device-card-top {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+  }
+
+  .device-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    box-shadow: 0 0 6px currentColor;
+  }
+
+  .device-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .device-meta {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .device-meta b { color: var(--text); font-weight: 500; }
+
+  .empty-devices {
+    font-size: 12px;
+    color: var(--muted);
+    padding: 14px 4px;
+    text-align: center;
+  }
+
+  .server-config {
+    display: flex;
+    gap: 8px;
+    margin-top: 4px;
+    flex-shrink: 0;
+  }
+
+  .server-config input {
+    flex: 1;
+    background: #0B1220;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    color: var(--text);
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    min-width: 0;
+  }
+  .server-config input:focus { outline: none; border-color: var(--signal-live); }
+
+  .server-config button {
+    background: #2C6BFF;
+    border: none;
+    border-radius: 8px;
+    padding: 8px 14px;
+    color: #fff;
+    font-weight: 700;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .server-config button:active { transform: translateY(1px); }
+
+  .hint {
+    font-size: 11px;
+    color: var(--muted);
+    margin-top: 8px;
+    line-height: 1.4;
+    flex-shrink: 0;
+  }
+
+  /* Marcador customizado */
+  .tracker-marker {
+    width: 20px;
+    height: 20px;
+    position: relative;
+  }
+  .tracker-marker .core {
+    position: absolute;
+    inset: 4px;
+    border-radius: 50%;
+    border: 2px solid #E4ECF7;
+    background: var(--marker-color, #1FB55A);
+    box-shadow: 0 0 12px var(--marker-color, #1FB55A);
+  }
+  .tracker-marker .ring {
+    position: absolute;
+    inset: 0;
+    border-radius: 50%;
+    background: var(--marker-color, #1FB55A);
+    opacity: 0.35;
+    animation: pulse 2s ease-out infinite;
+  }
+  .tracker-marker .label {
+    position: absolute;
+    top: 22px;
+    left: 50%;
+    transform: translateX(-50%);
+    white-space: nowrap;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text);
+    background: var(--panel-solid);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 2px 6px;
+  }
+
+  @media (max-width: 480px) {
+    .panel { width: calc(100vw - 24px); left: 12px; top: 12px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="map"></div>
+
+<div class="panel">
+  <div class="panel-header">
+    <span class="panel-title">Rastreamento ao vivo</span>
+    <div class="signal off" id="signalIndicator">
+      <div class="sweep"></div>
+      <div class="dot"></div>
+    </div>
+  </div>
+
+  <div class="status-row">
+    <span class="status-label" id="statusLabel" style="color: var(--signal-off)">Desconectado</span>
+  </div>
+
+  <div class="device-list-label" id="deviceListLabel">Dispositivos (0)</div>
+  <div class="device-list" id="deviceList">
+    <div class="empty-devices">Nenhum celular enviando localização ainda.</div>
+  </div>
+
+  <div class="device-list-label" style="margin-bottom:6px;">Servidor WebSocket</div>
+  <div class="server-config">
+    <input id="serverUrlInput" type="text" placeholder="wss://seu-servidor.onrender.com" />
+    <button id="connectBtn">Conectar</button>
+  </div>
+  <div class="hint">A conexão é restabelecida automaticamente em caso de queda. Clique num dispositivo na lista para centralizar o mapa nele.</div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+  // ---------- Mapa (Leaflet + OpenStreetMap, 100% gratuito) ----------
+  const map = L.map('map', { zoomControl: true }).setView([-14.235, -51.9253], 4); // centro: Brasil
+
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+    maxZoom: 19,
+    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+  }).addTo(map);
+
+  // Paleta de cores para diferenciar cada celular no mapa e na lista
+  const PALETTE = ['#1FB55A', '#2C6BFF', '#F2A93B', '#E5484D', '#B266FF', '#22C3D6', '#FF7AB6', '#C4E51F'];
+  function colorForDevice(deviceId) {
+    let hash = 0;
+    for (let i = 0; i < deviceId.length; i++) hash = (hash * 31 + deviceId.charCodeAt(i)) >>> 0;
+    return PALETTE[hash % PALETTE.length];
+  }
+
+  // devices: Map<deviceId, { deviceName, lat, lng, accuracy, timestamp, marker, circle, animFrame, color, online }>
+  const devices = new Map();
+
+  function makeMarkerIcon(color, name) {
+    return L.divIcon({
+      className: '',
+      html: `<div class="tracker-marker" style="--marker-color:${color}">
+               <div class="ring"></div><div class="core"></div>
+               <div class="label">${escapeHtml(name)}</div>
+             </div>`,
+      iconSize: [20, 20],
+      iconAnchor: [10, 10],
+    });
+  }
+
+  function escapeHtml(str) {
+    const div = document.createElement('div');
+    div.textContent = str;
+    return div.innerHTML;
+  }
+
+  function animateMarkerTo(entry, newLat, newLng) {
+    const start = entry.marker.getLatLng();
+    const end = L.latLng(newLat, newLng);
+    const duration = 900;
+    const startTime = performance.now();
+
+    if (entry.animFrame) cancelAnimationFrame(entry.animFrame);
+
+    function step(now) {
+      const t = Math.min((now - startTime) / duration, 1);
+      const eased = 1 - Math.pow(1 - t, 3);
+      const lat = start.lat + (end.lat - start.lat) * eased;
+      const lng = start.lng + (end.lng - start.lng) * eased;
+      entry.marker.setLatLng([lat, lng]);
+      if (entry.circle) entry.circle.setLatLng([lat, lng]);
+      if (t < 1) entry.animFrame = requestAnimationFrame(step);
+    }
+    entry.animFrame = requestAnimationFrame(step);
+  }
+
+  function upsertDevice(data) {
+    const { deviceId, deviceName, lat, lng, accuracy, timestamp } = data;
+    let entry = devices.get(deviceId);
+    const color = colorForDevice(deviceId);
+
+    if (!entry) {
+      const marker = L.marker([lat, lng], { icon: makeMarkerIcon(color, deviceName) }).addTo(map);
+      const circle = L.circle([lat, lng], {
+        radius: Math.max(accuracy || 15, 5),
+        color,
+        weight: 1,
+        fillColor: color,
+        fillOpacity: 0.08,
+      }).addTo(map);
+
+      entry = { deviceName, lat, lng, accuracy, timestamp, marker, circle, animFrame: null, color, online: true };
+      devices.set(deviceId, entry);
+
+      // Centraliza no primeiro dispositivo que aparecer, ou ajusta os limites se já houver outros
+      if (devices.size === 1) {
+        map.setView([lat, lng], 16);
+      } else {
+        const group = L.featureGroup(Array.from(devices.values()).map((d) => d.marker));
+        map.fitBounds(group.getBounds().pad(0.3));
+      }
+    } else {
+      entry.deviceName = deviceName;
+      entry.lat = lat;
+      entry.lng = lng;
+      entry.accuracy = accuracy;
+      entry.timestamp = timestamp;
+      entry.online = true;
+      entry.marker.setIcon(makeMarkerIcon(color, deviceName));
+      animateMarkerTo(entry, lat, lng);
+      if (entry.circle && typeof accuracy === 'number') entry.circle.setRadius(Math.max(accuracy, 5));
+    }
+
+    renderDeviceList();
+  }
+
+  function markDeviceOffline(deviceId) {
+    const entry = devices.get(deviceId);
+    if (entry) {
+      entry.online = false;
+      renderDeviceList();
+    }
+  }
+
+  function focusDevice(deviceId) {
+    const entry = devices.get(deviceId);
+    if (entry) {
+      map.setView([entry.lat, entry.lng], Math.max(map.getZoom(), 16), { animate: true });
+    }
+  }
+
+  function renderDeviceList() {
+    const listEl = document.getElementById('deviceList');
+    const labelEl = document.getElementById('deviceListLabel');
+    const entries = Array.from(devices.entries());
+    labelEl.textContent = `Dispositivos (${entries.length})`;
+
+    if (entries.length === 0) {
+      listEl.innerHTML = '<div class="empty-devices">Nenhum celular enviando localização ainda.</div>';
+      return;
+    }
+
+    listEl.innerHTML = entries
+      .map(([deviceId, entry]) => {
+        const time = entry.timestamp ? new Date(entry.timestamp).toLocaleTimeString('pt-BR') : '--:--:--';
+        return `
+          <div class="device-card ${entry.online ? '' : 'stale'}" data-device-id="${escapeHtml(deviceId)}">
+            <div class="device-card-top">
+              <div class="device-dot" style="background:${entry.color}; color:${entry.color}"></div>
+              <div class="device-name">${escapeHtml(entry.deviceName)}${entry.online ? '' : ' (offline)'}</div>
+            </div>
+            <div class="device-meta">
+              <div>Lat: <b>${entry.lat.toFixed(6)}</b></div>
+              <div>Lng: <b>${entry.lng.toFixed(6)}</b></div>
+              <div style="grid-column:1/-1">Últ. envio: <b>${time}</b></div>
+            </div>
+          </div>`;
+      })
+      .join('');
+
+    listEl.querySelectorAll('.device-card').forEach((card) => {
+      card.addEventListener('click', () => focusDevice(card.dataset.deviceId));
+    });
+  }
+
+  // ---------- WebSocket ----------
+  const STORAGE_KEY = 'tracker_dashboard_server_url';
+  const DEFAULT_URL = 'wss://my-rastreador.onrender.com';
+
+  const input = document.getElementById('serverUrlInput');
+  const connectBtn = document.getElementById('connectBtn');
+  const signalIndicator = document.getElementById('signalIndicator');
+  const statusLabel = document.getElementById('statusLabel');
+
+  let socket = null;
+  let reconnectTimer = null;
+  let reconnectDelay = 1500;
+
+  function setStatus(state) {
+    signalIndicator.classList.remove('off');
+    if (state === 'connected') {
+      signalIndicator.style.setProperty('--dot-color', 'var(--signal-live)');
+      statusLabel.textContent = 'Conectado ao servidor';
+      statusLabel.style.color = 'var(--signal-live)';
+    } else if (state === 'connecting') {
+      signalIndicator.style.setProperty('--dot-color', 'var(--signal-connecting)');
+      statusLabel.textContent = 'Conectando...';
+      statusLabel.style.color = 'var(--signal-connecting)';
+    } else {
+      signalIndicator.classList.add('off');
+      signalIndicator.style.setProperty('--dot-color', 'var(--signal-off)');
+      statusLabel.textContent = 'Desconectado';
+      statusLabel.style.color = 'var(--signal-off)';
+    }
+  }
+
+  function connect(url) {
+    if (!url) return;
+    if (socket) {
+      socket.onclose = null;
+      socket.close();
+    }
+    clearTimeout(reconnectTimer);
+    setStatus('connecting');
+
+    const wsUrl = url + (url.includes('?') ? '&' : '?') + 'role=dashboard';
+    socket = new WebSocket(wsUrl);
+
+    socket.onopen = () => {
+      setStatus('connected');
+      reconnectDelay = 1500;
+    };
+
+    socket.onmessage = (event) => {
+      let data;
+      try {
+        data = JSON.parse(event.data);
+      } catch (e) {
+        return;
+      }
+
+      if (data.type === 'snapshot' && Array.isArray(data.devices)) {
+        data.devices.forEach((d) => upsertDevice(d));
+        return;
+      }
+
+      if (data.type === 'device_offline' && data.deviceId) {
+        markDeviceOffline(data.deviceId);
+        return;
+      }
+
+      if (typeof data.lat === 'number' && typeof data.lng === 'number' && data.deviceId) {
+        upsertDevice(data);
+      }
+    };
+
+    socket.onclose = () => {
+      setStatus('disconnected');
+      reconnectTimer = setTimeout(() => connect(url), reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 1.6, 15000);
+    };
+
+    socket.onerror = () => {
+      socket.close();
+    };
+  }
+
+  connectBtn.addEventListener('click', () => {
+    const url = input.value.trim();
+    if (!url.startsWith('ws://') && !url.startsWith('wss://')) {
+      alert('A URL precisa começar com ws:// ou wss://');
+      return;
+    }
+    localStorage.setItem(STORAGE_KEY, url);
+    connect(url);
+  });
+
+  window.addEventListener('load', () => {
+    const savedUrl = localStorage.getItem(STORAGE_KEY) || DEFAULT_URL;
+    input.value = savedUrl;
+    connect(savedUrl);
+  });
+</script>
+</body>
+</html>
