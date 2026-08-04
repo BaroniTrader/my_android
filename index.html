@@ -291,12 +291,17 @@
     <button id="clearTrailsBtn" style="background:#1E2E47; flex:1;">Limpar rastros</button>
   </div>
 
+  <label style="display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); margin-bottom:10px; cursor:pointer;">
+    <input type="checkbox" id="roadSnapToggle" style="accent-color:#1FB55A;" />
+    Encaixar rastro nas ruas (beta, via OSRM/OpenStreetMap)
+  </label>
+
   <div class="device-list-label" style="margin-bottom:6px;">Servidor WebSocket</div>
   <div class="server-config">
     <input id="serverUrlInput" type="text" placeholder="wss://seu-servidor.onrender.com" />
     <button id="connectBtn">Conectar</button>
   </div>
-  <div class="hint">A conexão é restabelecida automaticamente em caso de queda. Clique num dispositivo na lista para centralizar o mapa nele. O rastro mostra o caminho percorrido desde que o painel foi aberto (até 6h ou 1500 pontos).</div>
+  <div class="hint">A conexão é restabelecida automaticamente em caso de queda. Clique num dispositivo na lista para centralizar o mapa nele. Com o encaixe nas ruas ativado, o rastro pode levar alguns segundos para se ajustar após cada trecho novo — é normal.</div>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -362,6 +367,57 @@
   const TRAIL_MAX_POINTS = 1500;
   const TRAIL_MAX_AGE_MS = 6 * 60 * 60 * 1000; // 6 horas
 
+  // ---------- Encaixe do rastro nas ruas (OSRM / OpenStreetMap, gratuito) ----------
+  // Usa o servidor público de demonstração do projeto OSRM. Por ser público e
+  // gratuito, tem limite de uso — por isso só reprocessamos aos poucos (a cada
+  // trecho novo, no máximo a cada 8s por dispositivo), nunca a rota inteira de
+  // uma vez. Se o serviço estiver fora do ar ou não conseguir encaixar algum
+  // trecho, o rastro simplesmente continua mostrando a linha reta normal ali.
+  const OSRM_MATCH_URL = 'https://router.project-osrm.org/match/v1/driving/';
+  const SNAP_THROTTLE_MS = 8000;
+  const SNAP_CHUNK_MAX_POINTS = 100; // limite prático de uma chamada ao serviço público
+
+  let roadSnapEnabled = localStorage.getItem('tracker_road_snap') !== 'off';
+
+  async function snapNewChunk(entry) {
+    if (!roadSnapEnabled) return;
+    const now = Date.now();
+    if (now - (entry.lastMatchAttempt || 0) < SNAP_THROTTLE_MS) return;
+
+    const unmatched = entry.path.slice(entry.matchedCount || 0);
+    if (unmatched.length < 2) return;
+
+    entry.lastMatchAttempt = now;
+    const chunk = unmatched.slice(0, SNAP_CHUNK_MAX_POINTS);
+
+    const coordsStr = chunk.map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(';');
+    const timestampsStr = chunk.map((p) => Math.round(p.ts / 1000)).join(';');
+    const url = `${OSRM_MATCH_URL}${coordsStr}?geometries=geojson&overview=full&timestamps=${timestampsStr}`;
+
+    try {
+      const res = await fetch(url);
+      const data = await res.json();
+      if (data.code === 'Ok' && Array.isArray(data.matchings) && data.matchings.length > 0) {
+        data.matchings.forEach((m) => {
+          m.geometry.coordinates.forEach(([lon, lat]) => entry.matchedCoords.push([lat, lon]));
+        });
+        entry.matchedCount = (entry.matchedCount || 0) + chunk.length;
+        redrawTrail(entry);
+      }
+      // code !== 'Ok' (ex: sem correspondência naquele trecho) -> mantém a linha reta ali, sem travar nada
+    } catch (err) {
+      console.warn('[OSRM] não foi possível encaixar o trecho nas ruas agora:', err.message);
+    }
+  }
+
+  // Desenha: parte já "encaixada" nas ruas (matchedCoords) + o pedaço mais recente
+  // ainda cru (path a partir de matchedCount), para o rastro sempre parecer em
+  // tempo real mesmo enquanto o próximo trecho ainda não foi processado.
+  function redrawTrail(entry) {
+    const liveTail = entry.path.slice(entry.matchedCount || 0).map((p) => [p.lat, p.lng]);
+    entry.trail.setLatLngs([...(entry.matchedCoords || []), ...liveTail]);
+  }
+
   function upsertDevice(data) {
     const { deviceId, deviceName, lat, lng, accuracy, timestamp } = data;
     let entry = devices.get(deviceId);
@@ -388,6 +444,9 @@
         deviceName, lat, lng, accuracy, timestamp: ts,
         marker, circle, trail, animFrame: null, color, online: true,
         path: [{ lat, lng, ts }],
+        matchedCoords: [],
+        matchedCount: 0,
+        lastMatchAttempt: 0,
       };
       devices.set(deviceId, entry);
 
@@ -413,8 +472,15 @@
       const cutoff = Date.now() - TRAIL_MAX_AGE_MS;
       while (entry.path.length > 1 && (entry.path.length > TRAIL_MAX_POINTS || entry.path[0].ts < cutoff)) {
         entry.path.shift();
+        if (entry.matchedCount > 0) entry.matchedCount -= 1;
       }
-      entry.trail.setLatLngs(entry.path.map((p) => [p.lat, p.lng]));
+      if (entry.matchedCount < 0) {
+        entry.matchedCount = 0;
+        entry.matchedCoords = [];
+      }
+
+      redrawTrail(entry);
+      snapNewChunk(entry); // assíncrono, throttled — atualiza o trail quando (e se) responder
     }
 
     renderDeviceList();
@@ -423,6 +489,8 @@
   function clearAllTrails() {
     devices.forEach((entry) => {
       entry.path = [{ lat: entry.lat, lng: entry.lng, ts: entry.timestamp }];
+      entry.matchedCoords = [];
+      entry.matchedCount = 0;
       entry.trail.setLatLngs([[entry.lat, entry.lng]]);
     });
   }
@@ -569,6 +637,13 @@
   });
 
   document.getElementById('clearTrailsBtn').addEventListener('click', clearAllTrails);
+
+  const roadSnapToggle = document.getElementById('roadSnapToggle');
+  roadSnapToggle.checked = roadSnapEnabled;
+  roadSnapToggle.addEventListener('change', () => {
+    roadSnapEnabled = roadSnapToggle.checked;
+    localStorage.setItem('tracker_road_snap', roadSnapEnabled ? 'on' : 'off');
+  });
 
   window.addEventListener('load', () => {
     const savedUrl = localStorage.getItem(STORAGE_KEY) || DEFAULT_URL;
